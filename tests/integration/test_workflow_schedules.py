@@ -223,7 +223,8 @@ def test_worker_rechecks_owner_grants_and_hides_ungranted_history(
         result = create(operator, token, [aid])
         schedule_id = result["id"]
         due = datetime.fromisoformat(result["next_run_at"])
-        advance_schedules(engine, due)
+        monkeypatch.setattr("backend.workflows.schedules.utcnow", lambda: due)
+        advance_schedules(engine)
         history = runs(operator, token, schedule_id)
         assert history["total"] == 1 and history["items"][0]["status"] == "RUNNING"
         old_run_id = history["items"][0]["id"]

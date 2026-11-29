@@ -8,6 +8,8 @@ import sys
 from pathlib import Path
 
 import pytest
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 
 from scripts import operations_backup as files
 from scripts.postgres_backup import restore, verify
@@ -75,7 +77,11 @@ def test_backup_job_cli_restores_real_database_and_preserves_previous_runs(
         files.restore(archive, key, tmp_path / "recovered")
         dump = tmp_path / "recovered/evidence/database.dump"
         metadata = verify(dump)
-        require(metadata.database.revision == "0011", "Missing migration state")
+        expected_revision = ScriptDirectory.from_config(Config("alembic.ini")).get_current_head()
+        require(
+            metadata.database.revision == expected_revision,
+            f"Expected backup migration {expected_revision}, found {metadata.database.revision}",
+        )
         stack.db.sql(stack.source, "INSERT INTO backup_job_probe(value) VALUES ('newer');")
         restore(stack.db, dump, stack.target)
         stack.databases.append(stack.target)

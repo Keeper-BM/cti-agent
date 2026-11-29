@@ -6,7 +6,8 @@ import { Notice } from "../../shared/components/Notice";
 import { formatKst } from "../../shared/format";
 import { useAction } from "../../shared/hooks/useAction";
 import { usePollingQuery } from "../../shared/hooks/usePollingQuery";
-import { createAsset, editAsset, listAssets, setAssetActive } from "./api";
+import { createAsset, editAsset, getAsset, listAssets, setAssetActive } from "./api";
+import { routeParam, workspaceLink } from "../workflows/api";
 import type { Asset, AssetCreate } from "./api";
 import { InventoryPanel } from "../inventories/InventoryPanel";
 import { CollectionPanel } from "../collections/CollectionPanel";
@@ -16,8 +17,9 @@ const exposureLabels = { PUBLIC: "외부 공개", INTERNAL: "내부", UNKNOWN: "
 export function AssetsPage() {
   const { api, isAdmin, canWrite } = useSession();
   const [page, setPage] = useState(0);
-  const [showForm, setShowForm] = useState(false);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [showForm, setShowForm] = useState(() => isAdmin && routeParam("new") === "1");
+  const [selectedId, setSelectedId] = useState<string | null>(() => routeParam("asset") || null);
+  const [setup, setSetup] = useState(() => routeParam("setup") === "ssh" && !!routeParam("asset"));
   const [detailOpen, setDetailOpen] = useState(false);
   const [collected, setCollected] = useState<{ assetId: string; inventoryId: string } | null>(null);
   const onCollected = useCallback((assetId: string, inventoryId: string) => {
@@ -25,6 +27,7 @@ export function AssetsPage() {
   }, []);
   const detailRef = useRef<HTMLElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const titleRef = useRef<HTMLHeadingElement>(null);
   const load = useCallback(
     (signal: AbortSignal) => listAssets(api!, page * 20, signal),
     [api, page],
@@ -33,8 +36,13 @@ export function AssetsPage() {
   const action = useAction();
   const assets = query.data?.items ?? [];
   const total = query.data?.total;
-  const selected = assets.find((asset) => asset.id === selectedId);
-
+  const onPage = assets.find((asset) => asset.id === selectedId);
+  const selectedLoad = useCallback(
+    (signal: AbortSignal) => getAsset(api!, selectedId!, signal),
+    [api, selectedId],
+  );
+  const extra = usePollingQuery(api && selectedId && !onPage ? selectedLoad : null, null);
+  const selected = onPage ?? (extra.data?.id === selectedId ? extra.data : null);
   useEffect(() => {
     if (selectedId && detailOpen) detailRef.current?.focus({ preventScroll: true });
   }, [selectedId, detailOpen]);
@@ -44,11 +52,27 @@ export function AssetsPage() {
     if (triggerRef.current?.isConnected) triggerRef.current.focus({ preventScroll: true });
   }
 
+  function openSetup(assetId: string) {
+    setShowForm(false);
+    setDetailOpen(false);
+    setSelectedId(assetId);
+    setSetup(true);
+  }
+
+  function closeSetup() {
+    if (routeParam("setup") === "ssh") {
+      window.location.replace("#/assets");
+      return;
+    }
+    setSetup(false);
+    setSelectedId(null);
+    titleRef.current?.focus();
+  }
+
   async function submitAsset(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!api) return;
-    const form = event.currentTarget;
-    const data = new FormData(form);
+    if (!api || action.pending) return;
+    const data = new FormData(event.currentTarget);
     const payload: AssetCreate = {
       asset_name: String(data.get("asset_name")).trim(),
       host: String(data.get("host")).trim() || null,
@@ -59,19 +83,36 @@ export function AssetsPage() {
       criticality: "UNKNOWN",
       collection_method: "MANUAL",
     };
-    if (await action.run(() => createAsset(api, payload), "자산을 등록했습니다.")) {
-      form.reset();
-      setShowForm(false);
+    if (
+      await action.run(async () => {
+        const added = await createAsset(api, payload);
+        openSetup(added.id);
+      }, "자산을 등록했습니다.")
+    ) {
       setPage(0);
-      setSelectedId(null);
       query.refresh();
     }
   }
 
+  const collectionPanel = selected && api && (
+    <CollectionPanel
+      key={`ssh-${selected.id}`}
+      api={api}
+      asset={selected}
+      onCollected={onCollected}
+      onProfileSaved={query.refresh}
+      onSetupClose={setup ? closeSetup : undefined}
+    />
+  );
+
   return (
     <>
       <Notice
-        error={action.error || (query.error && `${query.error} 최신 목록을 확인하지 못했습니다.`)}
+        error={
+          action.error ||
+          extra.error ||
+          (query.error && `${query.error} 최신 목록을 확인하지 못했습니다.`)
+        }
         success={action.notice}
       />
       <div className="inline-info">
@@ -84,7 +125,9 @@ export function AssetsPage() {
         <div className="panel-heading">
           <div>
             <div className="section-title">
-              <h2 id="assets-title">관리 자산</h2>
+              <h2 id="assets-title" ref={titleRef} tabIndex={-1}>
+                관리 자산
+              </h2>
               <span
                 className="count"
                 aria-label={total === undefined ? "자산 수 확인 전" : `전체 ${total}개`}
@@ -95,6 +138,11 @@ export function AssetsPage() {
             <p>등록된 자산의 주소와 관리 상태를 확인합니다.</p>
           </div>
           <div className="toolbar-actions">
+            {canWrite && !!total && (
+              <a className="button-link secondary-link" href={workspaceLink()}>
+                <Icon name="workflow" /> 분석 대상 선택
+              </a>
+            )}
             <button
               className="icon-button"
               disabled={!api || query.loading}
@@ -107,7 +155,13 @@ export function AssetsPage() {
             <button
               className="primary"
               disabled={!api || !isAdmin || action.pending}
-              onClick={() => setShowForm(!showForm)}
+              onClick={() => {
+                if (setup) {
+                  setSetup(false);
+                  setSelectedId(null);
+                }
+                setShowForm(!showForm);
+              }}
               aria-expanded={showForm}
             >
               {showForm ? (
@@ -124,7 +178,7 @@ export function AssetsPage() {
           <form id="asset-registration" className="asset-form" onSubmit={submitAsset}>
             <div className="form-heading">
               <strong>새 자산 등록</strong>
-              <span>주소는 등록 정보로만 저장됩니다.</span>
+              <span>저장하면 SSH 연결 설정이 바로 열립니다.</span>
             </div>
             <label>
               자산 이름 <span className="required">필수</span>
@@ -162,11 +216,26 @@ export function AssetsPage() {
                 취소
               </button>
               <button className="primary" disabled={action.pending} type="submit">
-                {action.pending ? "저장 중…" : "자산 저장"}
+                {action.pending ? "저장 중…" : "저장하고 SSH 설정"}
               </button>
             </div>
           </form>
         )}
+        {setup &&
+          (collectionPanel || (
+            <div className="collection-setup-loading">
+              {extra.error ? (
+                <button className="secondary" onClick={extra.refresh}>
+                  자산 다시 불러오기
+                </button>
+              ) : (
+                <p role="status">SSH 연결 설정을 불러오는 중…</p>
+              )}
+              <button className="text-button" onClick={closeSetup}>
+                자산 목록으로
+              </button>
+            </div>
+          ))}
         {assets.length ? (
           <div className={`asset-layout ${selected ? "has-detail" : ""}`}>
             <div className="table-wrap">
@@ -174,10 +243,11 @@ export function AssetsPage() {
                 <thead>
                   <tr>
                     <th>자산 이름</th>
-                    <th>IP / 호스트명</th>
-                    <th>예상 Ubuntu</th>
-                    <th>노출 범위</th>
-                    <th>상태</th>
+                    <th className="asset-extra">IP / 호스트명</th>
+                    <th className="asset-extra">예상 Ubuntu</th>
+                    <th className="asset-extra">SSH 연결 설정</th>
+                    <th className="asset-extra">마지막 분석</th>
+                    <th className="asset-status-col">상태</th>
                     <th>
                       <span className="sr-only">관리</span>
                     </th>
@@ -193,6 +263,7 @@ export function AssetsPage() {
                           aria-label={`${asset.asset_name} 상세 ${selectedId === asset.id && detailOpen ? "닫기" : "보기"}`}
                           onClick={(event) => {
                             triggerRef.current = event.currentTarget;
+                            setSetup(false);
                             setDetailOpen(selectedId !== asset.id || !detailOpen);
                             setSelectedId(asset.id);
                           }}
@@ -204,9 +275,18 @@ export function AssetsPage() {
                           {asset.owner_display_name || "담당자 미지정"}
                         </small>
                       </td>
-                      <td className="mono">{asset.host || "미등록"}</td>
-                      <td>{asset.expected_release || "미확정"}</td>
-                      <td>{exposureLabels[asset.exposure]}</td>
+                      <td className="mono asset-extra">{asset.host || "미등록"}</td>
+                      <td className="asset-extra">{asset.expected_release || "미확정"}</td>
+                      <td className="asset-extra">
+                        <span
+                          className={`profile-flag ${asset.ssh_configured ? "configured" : ""}`}
+                        >
+                          {asset.ssh_configured ? "설정됨" : "미설정"}
+                        </span>
+                      </td>
+                      <td className="asset-extra">
+                        {asset.last_analysis_at ? formatKst(asset.last_analysis_at) : "분석 전"}
+                      </td>
                       <td>
                         <span className={`badge ${asset.is_active ? "active" : "inactive"}`}>
                           <i />
@@ -214,23 +294,40 @@ export function AssetsPage() {
                         </span>
                       </td>
                       <td>
-                        <button
-                          className="text-button"
-                          disabled={!canWrite || action.pending}
-                          aria-label={`${asset.asset_name} ${asset.is_active ? "비활성화" : "활성화"}`}
-                          onClick={async () => {
-                            if (
-                              api &&
-                              (await action.run(
-                                () => setAssetActive(api, asset.id, !asset.is_active),
-                                "자산 상태를 변경했습니다.",
-                              ))
-                            )
-                              query.refresh();
-                          }}
-                        >
-                          {asset.is_active ? "비활성화" : "활성화"}
-                        </button>
+                        <div className="asset-row-actions">
+                          {isAdmin && asset.is_active && (
+                            <button
+                              type="button"
+                              className="text-button asset-setup-link"
+                              aria-label={`${asset.asset_name} ${asset.ssh_configured ? "SSH 연결 관리" : "SSH 연결 설정"}`}
+                              onClick={() => openSetup(asset.id)}
+                            >
+                              {asset.ssh_configured ? "SSH 연결 관리" : "SSH 연결 설정"}
+                            </button>
+                          )}
+                          <a className="asset-open-link" href={`#/workspace?asset=${asset.id}`}>
+                            분석 열기 <Icon name="arrow" />
+                          </a>
+                          {canWrite && (
+                            <button
+                              className="text-button"
+                              disabled={!canWrite || action.pending}
+                              aria-label={`${asset.asset_name} ${asset.is_active ? "비활성화" : "활성화"}`}
+                              onClick={async () => {
+                                if (
+                                  api &&
+                                  (await action.run(
+                                    () => setAssetActive(api, asset.id, !asset.is_active),
+                                    "자산 상태를 변경했습니다.",
+                                  ))
+                                )
+                                  query.refresh();
+                              }}
+                            >
+                              {asset.is_active ? "비활성화" : "활성화"}
+                            </button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -258,6 +355,9 @@ export function AssetsPage() {
                   </button>
                 </div>
                 <h3 id="asset-detail-title">{selected.asset_name}</h3>
+                <a className="button-link" href={`#/workspace?asset=${selected.id}`}>
+                  분석 워크스페이스 <Icon name="arrow" />
+                </a>
                 <p className="detail-sub">등록된 자산 정보</p>
                 <dl className="detail-list">
                   <div>
@@ -336,6 +436,7 @@ export function AssetsPage() {
               <button
                 disabled={page === 0}
                 onClick={() => {
+                  setSetup(false);
                   setSelectedId(null);
                   setPage(page - 1);
                 }}
@@ -348,6 +449,7 @@ export function AssetsPage() {
               <button
                 disabled={(page + 1) * 20 >= total!}
                 onClick={() => {
+                  setSetup(false);
                   setSelectedId(null);
                   setPage(page + 1);
                 }}
@@ -358,17 +460,12 @@ export function AssetsPage() {
           </div>
         )}
       </section>
-      {selected && api && (
+      {!setup && selected && api && (
         <>
           {canWrite && (
             <AssetEditor key={`edit-${selected.id}`} asset={selected} onSaved={query.refresh} />
           )}
-          <CollectionPanel
-            key={`ssh-${selected.id}`}
-            api={api}
-            asset={selected}
-            onCollected={onCollected}
-          />
+          {collectionPanel}
           <InventoryPanel
             key={selected.id}
             asset={selected}
